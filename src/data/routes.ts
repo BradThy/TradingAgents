@@ -23,6 +23,6 @@ export const ROUTES: { readonly [Name in Capability]: readonly ProviderName[] } 
   instruments: ["tauric"],
   syntheses: ["tauric"],
   crossSections: ["tauric"],
-  markets: ["tauric"],
+  markets: ["tauric", "yahoo"],
   predictionMarkets: ["polymarket"],
 };

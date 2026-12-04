@@ -14,7 +14,16 @@
 import YahooFinance from "yahoo-finance2";
 import { addDays, errorText } from "../../contracts/index.js";
 import { REQUEST_MS } from "../../contracts/limits.js";
-import type { Call, DailyBar, DailyBars, DataProvider, Instrument, Quote } from "../capabilities.js";
+import type {
+  Call,
+  DailyBar,
+  DailyBars,
+  DataProvider,
+  Instrument,
+  MarketView,
+  MarketViewName,
+  Quote,
+} from "../capabilities.js";
 import { DataError } from "../errors.js";
 import { parseInstrument } from "../instrument-key.js";
 
@@ -48,6 +57,13 @@ function us(symbol: string): string {
 
 /** The calls of yahoo-finance2 this provider uses, in the shapes it reads. */
 export type YahooClient = {
+  screener?(
+    options: {
+      scrIds: "day_gainers" | "day_losers" | "most_actives";
+      count: number;
+    },
+    module?: { fetchOptions?: RequestInit },
+  ): Promise<{ total: number; quotes: YahooQuote[] }>;
   quote(symbol: string, options?: unknown, module?: { fetchOptions?: RequestInit }): Promise<YahooQuote>;
   chart(
     symbol: string,
@@ -72,6 +88,12 @@ type YahooQuote = {
   regularMarketDayHigh?: number;
   regularMarketDayLow?: number;
   regularMarketVolume?: number;
+  averageDailyVolume10Day?: number;
+  averageDailyVolume3Month?: number;
+  fiftyDayAverage?: number;
+  twoHundredDayAverage?: number;
+  exchangeDataDelayedBy?: number;
+  quoteType?: string;
   fiftyTwoWeekLow?: number;
   fiftyTwoWeekHigh?: number;
   marketCap?: number;
@@ -132,6 +154,9 @@ export function yahooProvider(
   return {
     name: NAME,
     capabilities: {
+      markets: {
+        view: (view, call) => yahooMarketView(client, view, call),
+      },
       quotes: {
         quote: single,
         // One by one: a listing that has no quote is said, and the rest stand.
@@ -172,6 +197,82 @@ export function yahooProvider(
   } satisfies DataProvider;
 }
 
+async function yahooMarketView(client: YahooClient, view: MarketViewName, call?: Call): Promise<MarketView> {
+  const id =
+    view === "gainers"
+      ? "day_gainers"
+      : view === "losers"
+        ? "day_losers"
+        : view === "most_active"
+          ? "most_actives"
+          : null;
+
+  if (!id || !client.screener) {
+    throw new DataError("unsupported", `Yahoo does not support market view: ${view}`, { source: NAME });
+  }
+
+  const count = 50;
+
+  const screener = client.screener.bind(client);
+
+  const result = await called(() =>
+    screener({ scrIds: id, count }, { fetchOptions: call?.signal ? { signal: call.signal } : {} }),
+  );
+
+  const rows: MarketView["rows"] = [];
+  const missing: MarketView["missing"] = [];
+
+  for (const q of result.quotes) {
+    if (q.quoteType !== "EQUITY" || !US.includes(q.exchange ?? "") || q.regularMarketPrice == null) {
+      missing.push({
+        key: q.symbol,
+        reason: "Unsupported listing or missing price",
+      });
+      continue;
+    }
+
+    rows.push({
+      instrument: q.symbol,
+      name: q.longName ?? q.shortName ?? q.symbol,
+      exchange: q.exchange ?? null,
+      price: q.regularMarketPrice,
+      currency: q.currency ?? null,
+      change_percent: q.regularMarketChangePercent ?? null,
+      volume: q.regularMarketVolume ?? null,
+      market_cap: q.marketCap ?? null,
+      average_volume_10d: q.averageDailyVolume10Day ?? null,
+      average_volume_3m: q.averageDailyVolume3Month ?? null,
+      volume_vs_10d_daily_average:
+        q.averageDailyVolume10Day && q.averageDailyVolume10Day > 0 && q.regularMarketVolume != null
+          ? q.regularMarketVolume / q.averageDailyVolume10Day
+          : null,
+      sma_50: q.fiftyDayAverage ?? null,
+      sma_200: q.twoHundredDayAverage ?? null,
+      high_52w: q.fiftyTwoWeekHigh ?? null,
+      low_52w: q.fiftyTwoWeekLow ?? null,
+      market_state: q.marketState ?? null,
+      delay_minutes: q.exchangeDataDelayedBy ?? null,
+      quote_time: q.regularMarketTime ?? null,
+    });
+  }
+
+  return {
+    rows,
+    summary: {
+      screener: id,
+      total_matches: result.total,
+      requested: count,
+      returned: rows.length,
+      limitations:
+        "Yahoo predefined screener; not full market coverage. Prices may be delayed. Volume ratio is not adjusted for time of day.",
+    },
+    missing,
+    coverage: null,
+    through: null,
+    stale: null,
+    more: result.total > result.quotes.length,
+  };
+}
 function defaultClient(fetchImpl: typeof globalThis.fetch = fetch): YahooClient {
   const silent = { info() {}, warn() {}, error() {}, debug() {}, dir() {} };
   return new YahooFinance({
